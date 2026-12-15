@@ -1275,7 +1275,7 @@
   }
 
   function reparse() {
-    if (typeof lgReparse === 'function') { lgReparse(); return; }
+    if (typeof lgReparse === 'function') { lgReparse(); if (typeof lvInfo === 'function') lvInfo(); return; }
     parsed = null;
     if (!excel) { $('#xlInfo').textContent = '불러온 엑셀 없음'; renderSheetBox(); return; }
     parsed = buildModels();
@@ -1582,7 +1582,8 @@
       if (st && st.running) { alert('일괄 수정이 진행 중입니다. 끝나거나 멈춘 뒤에 탭을 바꿔 주세요.'); return; }
       lsSet(ACTIVE_KEY, id); location.reload();      // 탭마다 설정·엑셀·분석 결과가 따로 저장되어 있어 다시 열면 그 탭 상태로 복원됨
     });
-    $('#file').addEventListener('change', async (e) => { const f = e.target.files && e.target.files[0]; if (f) await loadExcelFile(f); e.target.value = ''; });
+    // 패널이 Shadow DOM 안이라 await 뒤에는 e.target 이 null 이 됨 → 입력칸을 먼저 잡아 둔다
+    $('#file').addEventListener('change', async (e) => { const inp = e.currentTarget || $('#file'); const f = inp.files && inp.files[0]; inp.value = ''; if (f) await loadExcelFile(f); });
     ['#company', '#multiRule', '#standalone', '#addCompany', '#addMissing', '#clearFix', '#applyDup', '#limit', '#gFrom', '#gTo', '#pressList', '#practice'].forEach((id) => $(id).addEventListener('change', () => { readCfgFromUi(); if (id === '#gFrom' || id === '#gTo') reparse(); }));
     // 시트 선택표: 체크 / 설정 열기 / 설정 값 변경
     $('#periodBox').addEventListener('change', (e) => {
@@ -2854,7 +2855,7 @@ ${nSim ? `· 엑셀에 비슷한 모델 있음 ${nSim}건 (같은 제품일 수 
   }
   const lgMatchQ = (it) => {
     if (!lgQuery) return true;
-    const hay = [it.model, it.code, it.siteName, it.msg, it.svcLabel, it.catLabel].join(' ').toLowerCase();
+    const hay = [it.model, it.alt, it.code, it.siteName, it.msg, it.svcLabel, it.catLabel].join(' ').toLowerCase();
     return lgQuery.toLowerCase().split(/\s+/).filter(Boolean).every((t) => hay.includes(t));
   };
   const lgInView = (it) => (lgFilter === 'all' || it.status === lgFilter) && lgMatchQ(it);
@@ -3088,6 +3089,665 @@ ${nSim ? `· 엑셀에 비슷한 모델 있음 ${nSim}건 (같은 제품일 수 
   }
 
   // ====================================================================
+  // 리빙 검수 (2026-11 개편 구조)
+  //  상품 1개 = 모델 1개, 그 안의 LG전자구독 렌탈사 줄이 방문관리별로 나뉨
+  //  ("6개월방문 / 라이트 플러스", "24개월방문 / 프리미엄", "셀프관리" …)
+  //  계산은 living.js(window.__tncLgLiving), 여기서는 사이트 읽기·화면·저장만.
+  // ====================================================================
+  const LV = window.__tncLgLiving;
+  // 동시 처리 (size 개씩): 리빙 분석·반영용
+  async function pool(items, size, worker, shouldStop) {
+    let i = 0;
+    const run = async () => { while (i < items.length && !shouldStop()) { const idx = i++; await worker(items[idx], idx); } };
+    await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+  }
+  const LV_PLAN_KEY = 'tncLgLivingPlan';
+  const LV_BRAND = '1002';
+  const LV_LABEL = { ok: '변경 있음', nochange: '일치', copy: '복사 등록 필요(다른 렌탈사에 있음)', newmodel: '모델 신규 등록 필요', newcycle: '방문관리 신규 등록 필요', variant: '변형 모델 확인(-S/-S2)', siteonly: '사이트에만 있는 방문관리', conflict: '엑셀 값 충돌', badrow: '엑셀 확인 필요', error: '오류', done: '변경완료', runfail: '변경 실패' };
+  const LV_CHIPS = ['all', 'ok', 'copy', 'newmodel', 'newcycle', 'variant', 'siteonly', 'conflict', 'badrow', 'done', 'runfail', 'nochange', 'error'];
+  const LV_ST_CLASS = { ok: 'ok', nochange: 'nochange', copy: 'addcompany', newmodel: 'nomodel', newcycle: 'nomodel', variant: 'conflict', siteonly: 'conflict', conflict: 'conflict', badrow: 'error', error: 'error', done: 'done', runfail: 'runfail' };
+  const LV_EXCL_KEY = 'tncLgLivingExclude';                       // 분석에서 뺄 제품군 (쉼표 구분, 기본 미니워시)
+  const LV_SANGJO = /소노아임레디|보람상조|상조/;                  // 상조 결합상품 렌탈사는 복사 원본으로 쓰지 않음
+  const lvExcl = () => String(($('#lvExclude') || {}).value || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+  let lvPlan = null, lvBusy = false, lvStop = false, lvFilter = 'all', lvQuery = '';
+
+  // 불러온 엑셀에서 리빙 시트 찾기: 이름에 '리빙'이 든 시트 우선, 없으면 양식(모델명·케어십형태·방문주기·36개월)이 맞는 첫 시트
+  function lvSheet() {
+    if (!excel || !LV) return null;
+    const names = Object.keys(excel.sheets);
+    const ok = names.filter((n) => !sheetHidden(n) && LV.isLivingSheet(excel.sheets[n]));
+    const name = ok.find((n) => /리빙|냉장/.test(n)) || ok[0];
+    return name ? { name, rows: excel.sheets[name] } : null;
+  }
+  function lvInfo() {
+    const el = $('#lvXl');
+    if (!el) return;
+    const sh = lvSheet();
+    if (!excel) { el.textContent = '① 엑셀 불러오기에서 리빙·냉장고 엑셀을 먼저 선택하세요.'; return; }
+    if (!sh) { el.innerHTML = `<span class="rv">${esc(excel.fileName)}: 리빙 양식(모델명·케어십형태·방문주기·36~72개월) 시트를 찾지 못함</span>`; return; }
+    const p = LV.parseSheet(sh.rows, sh.name);
+    el.innerHTML = `${esc(excel.fileName)} · 시트 <b>${esc(sh.name)}</b> · 요금 줄 <b>${p.recs.length}</b>개 · 모델 <b>${new Set(p.recs.map((r) => LV.normModel(r.model))).size}</b>개`;
+  }
+
+  // 목록 한 쪽 → [{code, model, name, keyword}]
+  function lvParseList(doc) {
+    const lf = doc.getElementById('ListForm');
+    if (!lf) throw new Error('상품 목록 표를 찾지 못함 (로그인 만료?)');
+    const headRow = [...lf.querySelectorAll('tr')].find((tr) => tr.querySelector('th') && /상품코드/.test(tr.textContent));
+    const heads = headRow ? [...headRow.children].map((h) => h.textContent.replace(/\s+/g, ' ').trim()) : [];
+    const ix = (label) => heads.findIndex((h) => h.includes(label));
+    const ci = ix('상품코드'), mi = ix('모델명'), ni = ix('상품명');
+    if (ci < 0 || mi < 0 || ni < 0) throw new Error('목록 표 구조가 달라졌습니다');
+    return [...lf.querySelectorAll('tr')].filter((tr) => tr.querySelector('input[name="idx[]"]')).map((tr) => {
+      const t = (i) => (i >= 0 && tr.children[i] ? tr.children[i].textContent.replace(/\s+/g, ' ').trim() : '');
+      const comp = t(ni);
+      return { code: t(ci), model: t(mi), name: lgNameHead(comp), keyword: (comp.match(/\*\s*검색문구\s*:\s*([^*]*)/) || [, ''])[1].trim(),
+        rentals: t(ix('렌탈사명')).split(',').map((x) => x.trim()).filter(Boolean), open: /진열/.test(tr.textContent) ? 'y' : 'n' };   // 숨김 상품 줄에는 '진열' 글자가 없음
+    });
+  }
+  // 렌탈사명 LG전자구독 + 진열(y) 또는 숨김(n) 상품 전부
+  async function lvLoadList(open, onProg) {
+    const out = [], seen = new Set();
+    for (let p = 1; p <= 60 && !lvStop; p++) {
+      const rows = lvParseList(await fetchDoc(`/admin/goods.php?brand=${LV_BRAND}&status_open=${open}&search_item=all&search_keyword=&rowcount=300&page=${p}`));
+      const fresh = rows.filter((r) => !seen.has(r.code));
+      if (!fresh.length) break;
+      fresh.forEach((r) => { seen.add(r.code); out.push(r); });
+      onProg && onProg(p, out.length);
+    }
+    return out;
+  }
+  // 상품 수정 페이지의 렌탈사 줄(등록된 것만) 읽기
+  function lvFormsOf(doc) {
+    return [...doc.querySelectorAll('form[id^="PriceInputForm_"]')].filter((f) => f.elements.mode && f.elements.mode.value === 'mod').map((f) => ({
+      fc: (f.elements.code || {}).value || f.id.replace('PriceInputForm_', ''),
+      brand: (f.elements.goods_brand || {}).value || '',
+      status: (f.elements.goods_status || {}).value || '',
+      card: (f.elements.goods_discount_card || {}).value || '',
+      brief: (f.elements.goods_briefing || {}).value || '',
+      slots: SLOTS.filter((s) => fld(f, 'goods_price', s)).map((s) => ({ s, period: digits(fval(f, 'goods_period', s)), con: fval(f, 'goods_con', s), price: fval(f, 'goods_price', s), saved: fval(f, 'goods_price_saved', s), mt: fval(f, 'goods_mtype', s), mc: fval(f, 'goods_mcycle', s) }))
+        .filter((x) => x.con || x.price || x.period),
+    }));
+  }
+
+  async function lvAnalyze() {
+    if (lvBusy) return;
+    if (!LV) { log('living.js 를 불러오지 못했습니다. 확장을 다시 로드하세요.'); return; }
+    const sh = lvSheet();
+    if (!sh) { lvInfo(); log('리빙 엑셀 시트를 찾지 못했습니다.'); return; }
+    lvBusy = true; lvStop = false;
+    const set = (v) => { const el = $('#lvText'); if (el) el.textContent = v; };
+    $('#lvGo').disabled = true; $('#lvStopBtn').style.display = '';
+    const pg = $('#lvProg'); pg.style.display = ''; setProg('#lvProg', null);
+    try {
+      const parsed = LV.parseSheet(sh.rows, sh.name);
+      const excl = lvExcl();
+      lsSet(LV_EXCL_KEY, excl.join(', '));
+      const recs = parsed.recs.filter((r) => !excl.some((x) => (r.family || '').includes(x)));
+      const exclN = parsed.recs.length - recs.length;
+      const groups = LV.groupRecs(recs);
+      const xlKeys = new Set(groups.flatMap((g) => g.keys || []));
+      groups.forEach((g) => { if (!g.bad) LV.fallbackKeys(g.alt ? [g.model, g.alt] : g.model, null).forEach((x) => xlKeys.add(x.key)); });   // FG24EN2 → FG24EN, N95THO-S2 → N95THO 상품도 읽어 둠
+      const shown = await lvLoadList('y', (p, n) => set(`진열 상품 목록 읽는 중 ${p}쪽 · ${n}건`));
+      const hidden = await lvLoadList('n', (p, n) => set(`숨김 상품 목록 읽는 중 ${p}쪽 · ${n}건`));
+      if (lvStop) { set('중지됨'); return; }
+      // 엑셀 모델과 이어질 수 있는 진열 상품만 수정 페이지를 읽는다
+      const cand = shown.filter((p) => { const k = LV.siteKeys(p); return [...k.main, ...k.kw, LV.hyphenBase(p.model)].some((x) => xlKeys.has(x)); });
+      setProg('#lvProg', 0, Math.max(1, cand.length));
+      let doneN = 0;
+      const errs = [];
+      await pool(cand, 4, async (p) => {
+        try { p.forms = lvFormsOf(await fetchEdit(p.code)); } catch (err) { p.forms = []; errs.push(`${p.code}: ${err.message || err}`); }
+        doneN++; setProg('#lvProg', doneN); set(`상품 렌탈사 줄 읽는 중 ${doneN}/${cand.length}`);
+      }, () => lvStop);
+      if (lvStop) { set('중지됨'); return; }
+      const items = LV.compare(groups, cand, hidden, { brand: LV_BRAND, brief: $('#lvOptBrief').checked });
+      errs.forEach((e) => items.push({ key: 'err|' + e, model: '', rows: [], status: 'error', code: e.split(':')[0], siteName: '', msg: e, notes: [], changes: [], visitLabel: '' }));
+      // LG전자구독에 없는 모델: 전체 렌탈사에서 검색 → 다른 렌탈사(상조 결합상품 제외)에 있으면 복사 등록 대상
+      await lvFindOthers(items.filter((x) => x.status === 'newmodel'), new Set(groups.filter((g) => !g.bad).flatMap((g) => g.keys)), set);
+      lvPlan = { at: Date.now(), fileName: excel.fileName, sheet: sh.name, recN: recs.length, exclN, excl, shownN: shown.length, items, selected: items.filter((x) => x.status === 'ok').map((x) => x.key) };
+      ssSet(LV_PLAN_KEY, lvPlan);
+      lvFilter = 'all';
+      set(`분석 완료 · 엑셀 ${recs.length}줄${exclN ? ` (제외 ${exclN}줄: ${excl.join(', ')})` : ''} / 진열 상품 ${shown.length}건 (이 중 엑셀 모델 ${cand.length}건 확인)`);
+      renderLv();
+    } catch (err) {
+      set('오류: ' + String(err && err.message || err));
+    } finally {
+      lvBusy = false; $('#lvGo').disabled = false; $('#lvStopBtn').style.display = 'none'; pg.style.display = 'none';
+    }
+  }
+
+  // 모델 신규 등록 필요 건 → 전체 렌탈사 상품목록에서 같은 모델 찾기 (읽기만)
+  //  찾으면 status 'copy' + it.others = [{code, rentals, model, open}] (복사 등록 원본 후보)
+  async function lvFindOthers(list, pureKeys, set) {
+    const altOf = new Map();                                        // 냉장고: 모델명 → [모델명, 구분1]
+    list.forEach((it) => altOf.set(it.model, it.alt ? [it.model, it.alt] : it.model));
+    const models = [...altOf.keys()];
+    const found = new Map();
+    let n = 0;
+    await pool(models, 4, async (model) => {
+      // 사이트 검색은 앞부분 일치도 찾으므로 가장 짧은 후보(하이픈 앞부분·끝 2/R 뗀 것)로 한 번만 검색
+      const terms = [...[].concat(altOf.get(model)).map(LV.normModel), ...LV.fallbackKeys(altOf.get(model), pureKeys).map((x) => x.key)].filter((x) => x.length >= 5).sort((a, b) => a.length - b.length);
+      const rows = [];
+      try {
+        // 구분1이 따로 있으면 두 이름 모두 검색 (앞부분이 같으면 짧은 쪽 한 번만)
+        const qs = terms.filter((q, i) => !terms.slice(0, i).some((p) => q.startsWith(p))).slice(0, 2);
+        for (const q of qs) rows.push(...lvParseList(await fetchDoc(`/admin/goods.php?search_item=all&search_keyword=${encodeURIComponent(q)}&rowcount=100`)));
+      } catch (err) { log(`[리빙] ${model} 다른 렌탈사 검색 실패: ${err.message || err}`); }
+      const hits = rows.filter((r, i, a) => a.findIndex((x) => x.code === r.code) === i && LV.rowMatches(altOf.get(model), r, pureKeys))
+        .filter((r) => !/\+/.test(r.model) && r.rentals.length && !r.rentals.every((x) => normCo(x) === normCo('LG전자구독')) && !r.rentals.every((x) => LV_SANGJO.test(x)));
+      found.set(model, hits);
+      n++; set(`다른 렌탈사에서 찾는 중 ${n}/${models.length}`);
+    }, () => lvStop);
+    list.forEach((it) => {
+      const hits = found.get(it.model) || [];
+      if (!hits.length) return;
+      hits.sort((a, b) => (a.open === b.open ? 0 : a.open === 'y' ? -1 : 1));
+      it.others = hits.map((h) => ({ code: h.code, rentals: h.rentals.join(','), model: h.model, open: h.open }));
+      it.status = 'copy';
+      it.msg = `LG전자구독에는 없고 다른 렌탈사 상품에 있음 → 복사 등록 필요\n` + hits.slice(0, 4).map((h) => `${h.code} · ${h.rentals.join(',')} · 모델 ${h.model}${h.open === 'y' ? '' : ' (숨김)'}`).join('\n') + (hits.length > 4 ? `\n외 ${hits.length - 4}개` : '');
+    });
+  }
+
+  const lvMatchQ = (it) => {
+    if (!lvQuery) return true;
+    const hay = [it.model, it.alt, it.code, it.siteName, it.msg, it.svcRaw, it.visitLabel, it.family].join(' ').toLowerCase();
+    return lvQuery.toLowerCase().split(/\s+/).filter(Boolean).every((t) => hay.includes(t));
+  };
+  const lvInView = (it) => (lvFilter === 'all' || it.status === lvFilter) && lvMatchQ(it);
+  const lvChosen = () => (lvPlan ? lvPlan.items.filter((it) => it.status === 'ok' && lvPlan.selected.includes(it.key) && lvInView(it)) : []);
+  const lvPriceTxt = (p) => LV.PERIODS.map((x) => (p && p[x] === 'x' ? '미운영' : p && p[x] ? lgWon(p[x]) : '-')).join(' / ');
+
+  function renderLv() {
+    const box = $('#lvBox');
+    if (!box || !lvPlan) return;
+    box.style.display = '';
+    const cnt = {}; lvPlan.items.forEach((r) => { cnt[r.status] = (cnt[r.status] || 0) + 1; });
+    $('#lvSum').innerHTML = `엑셀 ${lvPlan.recN}줄 · 진열 상품 ${lvPlan.shownN}건 → ` + LV_CHIPS.filter((k) => k !== 'all' && cnt[k]).map((k) => `${LV_LABEL[k]} <b>${cnt[k]}</b>`).join(' · ')
+      + `<div class="hint">${esc(lvPlan.fileName || '')} · ${esc(lvPlan.sheet || '')}${lvPlan.exclN ? ` · 제외 ${lvPlan.exclN}줄(${esc((lvPlan.excl || []).join(', '))})` : ''} · ${new Date(lvPlan.at).toLocaleString('ko-KR')}</div>`;
+    $('#lvChips').innerHTML = LV_CHIPS.filter((k) => k === 'all' || cnt[k]).map((k) => `<button class="chip ${lvFilter === k ? 'on' : ''}" data-f="${k}">${k === 'all' ? '전체' : LV_LABEL[k]}<i>${k === 'all' ? lvPlan.items.length : cnt[k]}</i></button>`).join('');
+    const list = lvPlan.items.filter(lvInView);
+    $('#lvQInfo').innerHTML = lvQuery ? `<b>‘${esc(lvQuery)}’</b> 검색 결과 <b>${list.length}</b>건` : `전체 <b>${list.length}</b>건 표시`;
+    $('#lvRows').innerHTML = list.slice(0, 1500).map((it) => {
+      const can = it.status === 'ok';
+      const detail = [it.msg ? it.msg.split('\n').map((x) => `<div class="ln">${esc(x)}</div>`).join('') : '',
+        (it.notes || []).length ? `<div class="hint">${it.notes.map(esc).join('<br>')}</div>` : '',
+        it.status === 'done' ? `<div class="hint" style="color:#13703a;font-weight:700">✔ 사이트에 반영됨${it.runAt ? ' · ' + esc(new Date(it.runAt).toLocaleString('ko-KR')) : ''}</div>` : '',
+        it.status === 'runfail' ? `<div class="rv">✖ 반영 실패: ${esc(it.runMsg || '')}</div>` : ''].join('');
+      const xl = it.rows && it.rows.length ? `<div class="hint">${esc(it.family || '')} · 엑셀 ${esc(it.rows.join('·'))}행</div><div class="hint">${esc(it.svcRaw || '')} · ${esc(it.visitLabel || '')}</div><div class="hint">${esc(lvPriceTxt(it.prices))}</div>` : `<div class="hint">${esc(it.visitLabel || '')}</div>`;
+      return `<tr class="${can ? 'chg' : ''}"><td>${can ? `<input type="checkbox" data-k="${esc(it.key)}"${lvPlan.selected.includes(it.key) ? ' checked' : ''}>` : ''}</td>`
+        + `<td><span class="st st-${LV_ST_CLASS[it.status] || 'error'}">${LV_LABEL[it.status] || it.status}</span></td>`
+        + `<td><div class="mdl">${esc(it.model)}</div>${it.alt ? `<div class="hint">구분1 ${esc(it.alt)}</div>` : ''}${xl}</td>`
+        + `<td>${it.code ? `<div class="code"><a href="${editUrl(it.code)}" target="_blank" rel="noopener">${esc(it.code)}</a></div>` : ''}<div class="hint">${esc(it.siteName || '')}</div>${it.cycleFrom ? `<div class="hint">렌탈사 줄: ${esc(it.cycleFrom)}</div>` : ''}</td>`
+        + `<td>${detail}</td></tr>`;
+    }).join('') + (list.length > 1500 ? `<tr><td colspan="5" class="hint">… 외 ${list.length - 1500}건 (엑셀 저장에서 전체 확인)</td></tr>` : '');
+    const n = lvChosen().length;
+    $('#lvSel').textContent = `선택 ${n}건`;
+    $('#lvTest').disabled = !n || lvBusy; $('#lvAll').disabled = !n || lvBusy;
+    const cb0 = $('#lvAllChk');
+    if (cb0) { const cc = list.filter((r) => r.status === 'ok'); const m = cc.filter((r) => lvPlan.selected.includes(r.key)).length; cb0.checked = !!cc.length && m === cc.length; cb0.indeterminate = m > 0 && m < cc.length; cb0.disabled = !cc.length; }
+  }
+
+  function lvExport() {
+    if (!lvPlan) return;
+    const head = ['상태', '제품군', '엑셀 행', '모델명', '구분1(단품모델명)', '케어십형태', '방문주기', '엑셀 36', '엑셀 48', '엑셀 60', '엑셀 72', '상품코드', '사이트 상품명', '사이트 렌탈사 줄(관리주기)', '내용', '메모'];
+    const pv = (it, p) => (it.prices && it.prices[p] === 'x' ? '미운영' : it.prices && it.prices[p] ? it.prices[p] : '');
+    const order = ['copy', 'newmodel', 'newcycle', 'variant', 'ok', 'conflict', 'siteonly', 'badrow', 'runfail', 'done', 'error', 'nochange'];
+    const sorted = [...lvPlan.items].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
+    const rows = sorted.map((it) => [LV_LABEL[it.status] || it.status, it.family || '', (it.rows || []).join('·'), it.model, it.alt || '', it.svcRaw || '', it.visitLabel || '', pv(it, 36), pv(it, 48), pv(it, 60), pv(it, 72), it.code || '', it.siteName || '', it.cycleFrom || '', String(it.msg || '').replace(/\n/g, ' | '), (it.notes || []).join(' | ')]);
+    const src = (it) => (it.others || []).map((o) => `${o.code}(${o.rentals}${o.open === 'y' ? '' : ',숨김'})`).join(' / ');
+    const newRows = sorted.filter((it) => ['copy', 'newmodel', 'newcycle', 'variant'].includes(it.status)).map((it) => [LV_LABEL[it.status], it.family || '', (it.rows || []).join('·'), it.model, it.alt || '', it.svcRaw || '', it.visitLabel || '', pv(it, 36), pv(it, 48), pv(it, 60), pv(it, 72), src(it), it.code || '', it.siteName || '', (it.notes || []).join(' | ')]);
+    downloadXlsx('LG전자_' + (/냉장/.test((lvPlan.fileName || '') + (lvPlan.sheet || '')) ? '냉장고' : '리빙') + '검수', [
+      { name: '검수결과', head: [...head, '복사 원본 후보(다른 렌탈사)'], rows: sorted.map((it, i) => [...rows[i], src(it)]) },
+      { name: '신규·복사 등록 필요', head: ['구분', '제품군', '엑셀 행', '모델명', '구분1(단품모델명)', '케어십형태', '방문주기', '36개월', '48개월', '60개월', '72개월', '복사 원본 후보(다른 렌탈사)', 'LG전자구독 상품코드(있으면)', '사이트 상품명', '메모'], rows: newRows },
+    ]);
+  }
+
+  // ---- 저장: 렌탈사 줄 하나를 백그라운드로 수정 (페이지 이동 없음) ----
+  async function lvPost(form) {
+    [...form.elements].forEach((e) => { e.disabled = false; });          // 비활성 칸(관리주기 등)도 함께 보내지게
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try { const res = await fetch('/admin/goodsprice_action.php', { method: 'POST', body: new FormData(form), credentials: 'include', signal: ctrl.signal }); return res.status; } catch { return 0; } finally { clearTimeout(timer); }
+  }
+  const lvFindForm = (doc, fc) => doc.getElementById('PriceInputForm_' + fc) || [...doc.querySelectorAll('form[id^="PriceInputForm_"]')].find((f) => f.elements.code && f.elements.code.value === String(fc));
+  async function lvSaveOne(it) {
+    const job = { changes: it.changes || [], cycleTo: it.cycleTo, briefTo: it.briefTo };
+    const doc = await fetchEdit(it.code);
+    const f = lvFindForm(doc, it.fc);
+    if (!f) throw new Error(`렌탈사 줄(${it.fc})을 찾지 못함`);
+    if ((f.elements.goods_brand || {}).value !== LV_BRAND) throw new Error('렌탈사가 LG전자구독이 아님');
+    if (!LV.verifyForm(f, job)) return '이미 같은 값 (건너뜀)';
+    // 분석 뒤 사이트 값이 바뀌었으면 멈춤 (다른 사람이 고쳤을 수 있음)
+    for (const c of job.changes) if (c.kind === 'price' && fval(f, 'goods_price', c.s) !== String(c.old)) throw new Error(`${c.period}개월 값이 분석 때(${c.old})와 다름(${fval(f, 'goods_price', c.s)}) → 다시 분석하세요`);
+    LV.applyToForm(f, job);
+    const st = await lvPost(f);
+    for (const w of [500, 1500, 3000]) {
+      await sleep(w);
+      try { const f2 = lvFindForm(await fetchEdit(it.code), it.fc); const v = f2 ? LV.verifyForm(f2, job) : '렌탈사 줄이 사라짐'; if (!v) return ''; if (w === 3000) throw new Error(`${v} (응답 ${st || '없음'})`); } catch (err) { if (w === 3000) throw err; }
+    }
+    return '';
+  }
+  async function lvRun(mode) {
+    if (lvBusy || !lvPlan) return;
+    let chosen = lvChosen();
+    if (!chosen.length) { log('반영할 건을 선택하세요.'); return; }
+    if (mode === 'test') chosen = chosen.slice(0, 1);
+    const msg = mode === 'test'
+      ? `1건만 시험 적용합니다.\n\n${chosen[0].model} (${chosen[0].code}) · ${chosen[0].cycleFrom || ''}\n${chosen[0].msg}\n\n저장 후 사이트에서 값을 눈으로 확인하세요.`
+      : `선택한 ${chosen.length}건을 사이트에 반영합니다.\n(렌탈사 줄의 렌탈료·금액(할인)·관리주기·추가안내정보만 수정, 상품 상태는 그대로)\n\n시작할까요?`;
+    if (!confirm(msg)) return;
+    lvBusy = true; lvStop = false;
+    $('#lvStopRun').style.display = ''; renderLv();
+    let ok = 0, fail = 0;
+    try {
+      await pool(chosen, mode === 'test' ? 1 : 3, async (it) => {
+        try {
+          const note = await lvSaveOne(it);
+          it.status = 'done'; it.runMsg = note; it.runAt = Date.now(); ok++;
+          lvPlan.selected = lvPlan.selected.filter((k) => k !== it.key);
+        } catch (err) { it.status = 'runfail'; it.runMsg = String(err && err.message || err); it.runAt = Date.now(); fail++; }
+        ssSet(LV_PLAN_KEY, lvPlan); renderLv();
+        log(`[리빙] ${it.model} ${it.code} ${it.cycleFrom || ''}: ${it.status === 'done' ? '완료' + (it.runMsg ? ' · ' + it.runMsg : '') : '실패 · ' + it.runMsg}`);
+      }, () => lvStop);
+    } finally {
+      lvBusy = false; $('#lvStopRun').style.display = 'none';
+      log(`[리빙] 반영 끝: 성공 ${ok} · 실패 ${fail}${lvStop ? ' (중지됨)' : ''}`);
+      renderLv();
+      if (mode === 'test' && chosen[0].code) log(`시험 적용한 상품: ${location.origin}${editUrl(chosen[0].code)}`);
+    }
+  }
+
+  // ====================================================================
+  // 신규 상품 렌탈료 일괄 등록 (v0.5.0)
+  //  새로 등록(복사)한 냉장고 상품은 렌탈사 줄이 하나도 없어서 위 검수(렌탈사명 LG전자구독 목록 기준)에 잡히지 않는다.
+  //  엑셀 줄(모델·케어십·방문주기·36~72개월)마다 모델명으로 상품을 찾아 LG전자구독 렌탈사 줄을 새로 [등록]한다.
+  //   - 관리유형 방문 / 관리주기 "12개월방문 / 라이트", 금액(할인) = 엑셀 요금, 제휴카드 금액 = 요금 − 제휴카드
+  //   - 추가 안내정보 = 문구 틀의 {총요금}(72개월 요금 × 72)·{방문}(12개월) 을 채움
+  //   - 같은 관리주기 줄이 이미 있으면 건너뜀 (두 번 눌러도 같은 결과)
+  //   - 상품마다 한 번: 상품명 "LG전자" → "LG전자 구독", 검색키워드에서 지정 문구(복사하며 남은 S836MTE032.CKOR 등) 삭제
+  // ====================================================================
+  const NR_KEY = 'tncLgNewRegCfg';
+  const NR_BRIEF_DEF = '케어솔루션 총요금 {총요금}원 ({방문} 방문 기준)\n- 대표요금제 기준이며 요금제에 따라 케어솔루션 총비용이 다를 수 있음\n- 년동안 무상 A/S (계약기간 내)\n- 초기 구입비용 0원 (84개월 분할납부)\n\n※총 계약기간 동안 상품의 소유권은 LG전자에게 있습니다.\n※분실료 기준 : 상품판매가-{(상품판매가÷60개월)×사용개월수}, 파손의 경우 분실료의 50%\n※의무 사용기간 내에 해지 시 위약금 등 비용이 발생할 수 있으며 의무 사용기간이 경과하였더라도, \n  계약기간 이내에 해지할 경우 철거료 등 부대비용이 일부 발생할 수 있습니다.\n※제휴카드의 전월 실적에 따라 월 케어솔루션 요금이 청구할인 됩니다.';
+  const NR_LABEL = { reg: '등록 예정', have: '이미 있음(건너뜀)', nf: '상품 없음', multi: '상품 여러 개(확인)', bad: '엑셀 확인', done: '등록 완료', fail: '실패' };
+  const NR_CLS = { reg: 'ok', have: 'nochange', nf: 'nomodel', multi: 'conflict', bad: 'error', done: 'done', fail: 'runfail' };
+  let nrPlan = null, nrBusy = false, nrStop = false;
+  const nrCfg = () => ({
+    card: Number(String(($('#nrCard') || {}).value || '').replace(/[^\d]/g, '')) || 0,
+    brief: String(($('#nrBrief') || {}).value || ''),
+    nameOn: !!($('#nrName') || {}).checked,
+    kwOn: !!($('#nrKwOn') || {}).checked,
+    kwDel: String(($('#nrKw') || {}).value || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean),
+  });
+  const nrSaveCfg = () => { const c = nrCfg(); lsSet(NR_KEY, { card: c.card, brief: c.brief, nameOn: c.nameOn, kwOn: c.kwOn, kw: c.kwDel.join(', ') }); };
+  // 상품명 앞부분 "LG전자" → "LG전자 구독" (이미 "LG전자 구독"/"LG전자구독"이면 그대로)
+  const nrNameTo = (n) => { const s = String(n || ''); if (/^LG전자\s*구독/.test(s) || !/^LG전자/.test(s)) return s; return s.replace(/^LG전자\s*/, 'LG전자 구독 '); };
+  // 검색키워드(쉼표 구분)에서 지울 문구와 같은 항목만 뺌 (대소문자·공백 무시). 그 상품 모델명과 같은 항목은 지우지 않음
+  const nrKwTo = (kw, del, model) => {
+    const dk = new Set(del.map((x) => x.toUpperCase().replace(/\s+/g, '')));
+    const own = LV.normModel(model);
+    const parts = String(kw || '').split(',');
+    const keep = parts.filter((p) => { const k = p.trim().toUpperCase().replace(/\s+/g, ''); return !(k && dk.has(k) && LV.normModel(k.replace(/\.[A-Z0-9]{2,8}$/, '')) !== own); });
+    return keep.length === parts.length ? String(kw || '') : keep.map((x) => x.trim()).filter(Boolean).join(',');
+  };
+  // 추가 안내정보: 총요금 = 72개월 요금 × 72 (72개월이 없으면 가장 긴 개월 요금 × 그 개월)
+  function nrBrief(tpl, g) {
+    const ps = LV.PERIODS.filter((p) => typeof g.prices[p] === 'number');
+    const p = ps.includes(72) ? 72 : ps[ps.length - 1];
+    const total = p ? Number(g.prices[p]) * p : 0;
+    const visit = g.visit === 0 ? '셀프관리' : `${g.visit}개월`;
+    let t = String(tpl).replace(/\{총요금\}/g, total.toLocaleString('ko-KR')).replace(/\{방문\}/g, visit);
+    if (g.visit === 0) t = t.replace('셀프관리 방문 기준', '셀프관리 기준');
+    return { text: t, basis: p };
+  }
+  // 이 상품의 LG전자구독 줄 중 같은 관리주기(방문주기+서비스) 줄
+  //  g = 엑셀 묶음 또는 미리보기 항목 (서비스는 svc 가 없으면 svcRaw 로 계산 — 0.5.1 까지 항목에 svc 가 없어 등록 확인이 늘 실패하던 버그)
+  const nrSameRow = (forms, g) => {
+    const want = LV.svcKey(g.svc || g.svcRaw || '');
+    return forms.filter((f) => String(f.brand) === LV_BRAND && f.status !== 'd').find((f) => {
+      const mc = (f.slots.map((x) => x.mc).find(Boolean)) || '', mt = (f.slots.map((x) => x.mt).find(Boolean)) || '';
+      const c = LV.parseCycle(mc, mt);
+      return c.visit === g.visit && (g.visit === 0 || LV.svcKey(c.svc) === want);
+    });
+  };
+  // 모델명으로 상품 찾기 (모델명 칸이 정확히 같은 상품, 렌탈사 상관없음)
+  async function nrFindProds(names) {
+    const out = [];
+    for (const nm of names.filter(Boolean)) {
+      const rows = lvParseList(await fetchDoc(`/admin/goods.php?search_item=goods_modelname&search_keyword=${encodeURIComponent(nm)}&rowcount=100`));
+      rows.filter((r) => LV.normModel(r.model) === LV.normModel(nm) && !out.some((x) => x.code === r.code)).forEach((r) => out.push(r));
+      if (out.length) break;
+    }
+    // 같은 모델의 상조 결합상품(보람상조피플·소노아임레디 등만 있는 상품)은 대상이 아님
+    const own = out.filter((r) => !(r.rentals.length && r.rentals.every((x) => LV_SANGJO.test(x))));
+    return own.length ? own : out;
+  }
+
+  async function nrPreview() {
+    if (nrBusy) return;
+    const sh = lvSheet();
+    if (!sh) { log('[신규등록] 엑셀(모델명·케어십형태·방문주기·36~72개월)을 먼저 불러오세요.'); return; }
+    nrBusy = true; nrStop = false; nrSaveCfg();
+    const set = (v) => { const e = $('#nrText'); if (e) e.textContent = v; };
+    nrLock(true);
+    try {
+      const cfg = nrCfg();
+      if (!cfg.card) {
+        try { const t = await (await fetch(`/admin/goods_card_action.php?brand=${LV_BRAND}`, { credentials: 'same-origin' })).text(); const n = Number(t.replace(/[^\d]/g, '')); if (n) { $('#nrCard').value = String(n); cfg.card = n; } } catch { /* 기본값 없음 */ }
+      }
+      const groups = LV.groupRecs(LV.parseSheet(sh.rows, sh.name).recs);
+      const models = [];
+      groups.forEach((g) => { const k = LV.normModel(g.model); if (!models.some((m) => m.k === k)) models.push({ k, model: g.model, alt: g.alt || '' }); });
+      const prodOf = new Map(), docOf = new Map();
+      let n = 0;
+      setProg('#nrProg', 0, Math.max(1, models.length)); $('#nrProg').style.display = '';
+      await pool(models, 4, async (m) => {
+        try {
+          const ps = await nrFindProds([m.model, m.alt]);
+          prodOf.set(m.k, ps);
+          if (ps.length === 1) docOf.set(ps[0].code, await fetchEdit(ps[0].code));
+        } catch (err) { prodOf.set(m.k, { err: String(err && err.message || err) }); }
+        n++; setProg('#nrProg', n); set(`상품 찾는 중 ${n}/${models.length}`);
+      }, () => nrStop);
+      if (nrStop) { set('중지됨'); return; }
+      const items = [], prods = {};
+      for (const g of groups) {
+        const it = { key: g.key, model: g.model, alt: g.alt || '', rows: g.rows, svcRaw: g.svcRaw, svc: g.svc, visit: g.visit, prices: g.prices, cycle: g.bad ? '' : LV.cycleText(g.visit, g.svcRaw || g.svc), status: '', code: '', name: '', msg: '' };
+        items.push(it);
+        if (g.bad) { it.status = 'bad'; it.msg = g.bad; continue; }
+        if (g.conflict) { it.status = 'bad'; it.msg = '같은 모델·케어십·방문주기 줄의 가격이 서로 다름: ' + g.conflict.join(' / '); continue; }
+        const ps = prodOf.get(LV.normModel(g.model)) || [];
+        if (ps.err) { it.status = 'bad'; it.msg = '검색 실패: ' + ps.err; continue; }
+        if (!ps.length) { it.status = 'nf'; it.msg = '모델명이 같은 상품이 사이트에 없음'; continue; }
+        if (ps.length > 1) { it.status = 'multi'; it.msg = '모델명이 같은 상품이 여러 개: ' + ps.map((p) => `${p.code}(${p.rentals.join(',') || '렌탈사 없음'})`).join(', '); continue; }
+        const doc = docOf.get(ps[0].code);
+        if (!doc) { it.status = 'bad'; it.msg = '상품 페이지를 읽지 못함'; continue; }
+        const mf = doc.forms.modifyForm;
+        it.code = ps[0].code; it.name = (mf.elements.goods_name || {}).value || '';
+        const same = nrSameRow(lvFormsOf(doc), g);
+        if (same) { it.status = 'have'; it.msg = `이미 "${it.cycle}" 줄이 있음 (렌탈사 줄 ${same.fc})`; }
+        else {
+          const nums = LV.PERIODS.filter((p) => typeof g.prices[p] === 'number');
+          if (!nums.length) { it.status = 'bad'; it.msg = '숫자 요금이 없음'; continue; }
+          const b = nrBrief(cfg.brief, g);
+          it.status = 'reg'; it.brief = b.text;
+          it.msg = nums.map((p) => `${p}개월 ${won(g.prices[p])}`).join(' · ') + ` · 총요금 ${(Number(g.prices[b.basis]) * b.basis).toLocaleString('ko-KR')}원(${b.basis}개월×${b.basis})` + (b.basis !== 72 ? ' ※72개월 없음' : '');
+        }
+        if (!prods[it.code]) {
+          const kw = (mf.elements.goods_keyword || {}).value || '';
+          const p = { code: it.code, model: ps[0].model, nameFrom: it.name, kwFrom: kw, nameTo: null, kwTo: null };
+          if (cfg.nameOn) { const t = nrNameTo(it.name); if (t !== it.name) p.nameTo = t; }
+          if (cfg.kwOn && cfg.kwDel.length) { const t = nrKwTo(kw, cfg.kwDel, ps[0].model); if (t !== kw) p.kwTo = t; }
+          prods[it.code] = p;
+        }
+      }
+      nrPlan = { at: Date.now(), card: cfg.card, items, prods };
+      const cnt = {}; items.forEach((x) => { cnt[x.status] = (cnt[x.status] || 0) + 1; });
+      const metaN = Object.values(prods).filter((p) => p.nameTo != null || p.kwTo != null).length;
+      set(`미리보기 완료 · 엑셀 ${items.length}줄 → ` + Object.keys(NR_LABEL).filter((k) => cnt[k]).map((k) => `${NR_LABEL[k]} ${cnt[k]}`).join(' · ') + ` · 상품명/검색키워드 바꿀 상품 ${metaN}개 · 제휴카드 ${won(cfg.card)}원`);
+      nrRender();
+    } catch (err) { set('오류: ' + String(err && err.message || err)); }
+    finally { nrBusy = false; nrLock(false); $('#nrProg').style.display = 'none'; }
+  }
+
+  function nrRender() {
+    const tb = $('#nrRows');
+    if (!tb || !nrPlan) return;
+    const order = ['reg', 'fail', 'multi', 'nf', 'bad', 'done', 'have'];
+    const list = [...nrPlan.items].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
+    const shown = new Set();
+    tb.innerHTML = list.slice(0, 1500).map((it) => {
+      const p = it.code ? nrPlan.prods[it.code] : null;
+      let meta = '';
+      if (p && !shown.has(p.code)) {
+        shown.add(p.code);
+        if (p.nameTo != null) meta += `<div class="hint">상품명: ${esc(p.nameFrom)} → <b>${esc(p.nameTo)}</b>${p.nameDone ? ' ✔' : ''}</div>`;
+        if (p.kwTo != null) meta += `<div class="hint">검색키워드: "${esc(p.kwFrom)}" → "${esc(p.kwTo)}"${p.kwDone ? ' ✔' : ''}</div>`;
+      }
+      return `<tr><td><span class="st st-${NR_CLS[it.status] || 'error'}">${NR_LABEL[it.status] || it.status}</span></td>`
+        + `<td><div class="mdl">${esc(it.model)}</div><div class="hint">${esc(it.cycle || it.svcRaw || '')} · 엑셀 ${esc((it.rows || []).join('·'))}행</div></td>`
+        + `<td>${it.code ? `<div class="code"><a href="${editUrl(it.code)}" target="_blank" rel="noopener">${esc(it.code)}</a></div><div class="hint">${esc(it.name || '')}</div>` : ''}</td>`
+        + `<td><div class="ln">${esc(it.msg || '')}</div>${it.runMsg ? `<div class="${it.status === 'fail' ? 'rv' : 'hint'}">${esc(it.runMsg)}</div>` : ''}${meta}</td></tr>`;
+    }).join('');
+    $('#nrBox').style.display = '';
+    const todo = nrTodoCodes();
+    $('#nrTest').disabled = !todo.length || nrBusy; $('#nrAll').disabled = !todo.length || nrBusy;
+    $('#nrSel').textContent = `처리할 상품 ${todo.length}개`;
+  }
+  // 할 일이 있는 상품 (등록 예정 줄 또는 상품명/검색키워드 변경)
+  const nrTodoCodes = () => {
+    if (!nrPlan) return [];
+    const s = new Set(nrPlan.items.filter((x) => x.status === 'reg' || x.status === 'fail').map((x) => x.code).filter(Boolean));
+    Object.values(nrPlan.prods).forEach((p) => { if ((p.nameTo != null && !p.nameDone) || (p.kwTo != null && !p.kwDone)) s.add(p.code); });
+    return [...s];
+  };
+  function nrLock(on) { ['#nrGo', '#nrTest', '#nrAll'].forEach((s) => { const b = $(s); if (b) b.disabled = on; }); const st = $('#nrStopBtn'); if (st) st.style.display = on ? '' : 'none'; }
+
+  // 상품 본체(modifyForm) 저장: 상품명·검색키워드 (응답이 멈출 수 있어 2초 뒤 다시 읽어 확인)
+  async function nrPostMain(form) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    try { await fetch('/admin/goods_action.php?mode=mod&move=list', { method: 'POST', body: new FormData(form), credentials: 'include', signal: ctrl.signal }); } catch { /* 다시 읽어서 확인 */ } finally { clearTimeout(timer); }
+  }
+  // 새 렌탈사 줄 등록 폼 채우기
+  function nrFill(nf, it, card, goodsName) {
+    [...nf.elements].forEach((e) => { e.disabled = false; e.readOnly = false; });
+    const E = (n) => nf.elements[n];
+    const setv = (n, v) => { const e = E(n); if (e) e.value = v; };
+    const brand = E('goods_brand');
+    if (!brand || ![...brand.options].some((o) => o.value === LV_BRAND)) throw new Error('신규 등록 렌탈사 목록에 LG전자구독(1002)이 없음');
+    brand.value = LV_BRAND;
+    setv('goods_discount_card', String(card));
+    setv('goods_briefing', it.brief);
+    setv('goods_status', 'a');
+    if (goodsName && E('goods_name')) setv('goods_name', goodsName);
+    const slots = SLOTS.filter((s) => E('goods_price_' + s));
+    const nums = LV.PERIODS.filter((p) => typeof it.prices[p] === 'number');
+    if (nums.length > slots.length) throw new Error('렌탈료 칸이 모자람');
+    slots.forEach((s, i) => {
+      const p = nums[i];
+      ['goods_period_', 'goods_con_', 'goods_fixprice_', 'goods_price_', 'goods_price_saved_', 'goods_promo_', 'goods_mtype_', 'goods_mcycle_'].forEach((n) => setv(n + s, ''));
+      if (!p) return;
+      const price = Number(it.prices[p]);
+      setv('goods_period_' + s, `의무${p}`); setv('goods_con_' + s, `계약${p}개월`);
+      setv('goods_price_' + s, String(price)); setv('goods_price_saved_' + s, String(Math.max(0, price - card)));
+      setv('goods_mtype_' + s, it.visit === 0 ? 'self' : 'visit'); setv('goods_mcycle_' + s, it.cycle);
+    });
+  }
+  // 등록됐는지: LG전자구독 줄 중 관리주기가 같고 요금이 모두 맞는 줄
+  function nrCheck(doc, it) {
+    const f = nrSameRow(lvFormsOf(doc), it);
+    if (!f) return `"${it.cycle}" 줄이 아직 없음`;
+    for (const p of LV.PERIODS) {
+      if (typeof it.prices[p] !== 'number') continue;
+      const s = f.slots.find((x) => x.period === p);
+      if (!s || Number(s.price) !== Number(it.prices[p])) return `${p}개월 ${won(it.prices[p])}원이 반영되지 않음`;
+    }
+    return '';
+  }
+  async function nrDoProduct(code, cfgCard) {
+    const p = nrPlan.prods[code];
+    const its = nrPlan.items.filter((x) => x.code === code && (x.status === 'reg' || x.status === 'fail'));
+    let doc = await fetchEdit(code);
+    let curName = (doc.forms.modifyForm.elements.goods_name || {}).value || '';
+    // 1) 상품명·검색키워드
+    if (p && ((p.nameTo != null && !p.nameDone) || (p.kwTo != null && !p.kwDone))) {
+      const mf = doc.forms.modifyForm;
+      const kw = (mf.elements.goods_keyword || {}).value || '';
+      if (p.nameTo != null) { if (curName !== p.nameFrom && curName !== p.nameTo) throw new Error('상품명이 미리보기 때와 다름 → 다시 미리보기'); mf.elements.goods_name.value = p.nameTo; }
+      if (p.kwTo != null && mf.elements.goods_keyword) { if (kw !== p.kwFrom && kw !== p.kwTo) throw new Error('검색키워드가 미리보기 때와 다름 → 다시 미리보기'); mf.elements.goods_keyword.value = p.kwTo; }
+      await nrPostMain(mf);
+      let okM = false;
+      for (const w of [500, 1500, 3000]) {
+        await sleep(w);
+        doc = await fetchEdit(code);
+        const m2 = doc.forms.modifyForm.elements;
+        const nOk = p.nameTo == null || (m2.goods_name || {}).value === p.nameTo;
+        const kOk = p.kwTo == null || (m2.goods_keyword || {}).value === p.kwTo;
+        if (nOk && kOk) { okM = true; break; }
+      }
+      if (!okM) throw new Error('상품명/검색키워드 저장이 확인되지 않음');
+      if (p.nameTo != null) p.nameDone = true;
+      if (p.kwTo != null) p.kwDone = true;
+      curName = (doc.forms.modifyForm.elements.goods_name || {}).value || curName;
+    }
+    // 2) 렌탈사 줄 등록 (줄마다 새로 읽은 문서의 빈 등록 폼 사용)
+    for (const it of its) {
+      if (nrStop) break;
+      try {
+        if (!nrCheck(doc, it)) { it.status = 'done'; it.runMsg = '이미 등록돼 있음'; continue; }
+        const nf = doc.getElementById('PriceInputForm');
+        if (!nf) throw new Error('신규 등록 폼이 없음');
+        nrFill(nf, it, cfgCard, curName);
+        const st = await lvPost(nf);
+        let v = '';
+        for (const w of [500, 1500, 3000, 5000]) {
+          await sleep(w);
+          doc = await fetchEdit(code);
+          v = nrCheck(doc, it);
+          if (!v) break;
+        }
+        if (v) throw new Error(`${v} (응답 ${st || '없음'})`);
+        it.status = 'done'; it.runMsg = `등록됨 · ${new Date().toLocaleTimeString('ko-KR')}`;
+      } catch (err) { it.status = 'fail'; it.runMsg = String(err && err.message || err); }
+    }
+  }
+  async function nrRun(mode) {
+    if (nrBusy || !nrPlan) return;
+    let codes = nrTodoCodes();
+    if (!codes.length) { log('[신규등록] 처리할 상품이 없습니다. 먼저 미리보기를 하세요.'); return; }
+    if (mode === 'test') codes = codes.slice(0, 1);
+    const regN = nrPlan.items.filter((x) => codes.includes(x.code) && (x.status === 'reg' || x.status === 'fail')).length;
+    const c = nrCfg();
+    const msg = mode === 'test'
+      ? `1개 상품만 시험 적용합니다: ${codes[0]}\n렌탈사 줄 ${regN}개 등록${nrPlan.prods[codes[0]] && nrPlan.prods[codes[0]].nameTo != null ? ' + 상품명 변경' : ''}${nrPlan.prods[codes[0]] && nrPlan.prods[codes[0]].kwTo != null ? ' + 검색키워드 정리' : ''}\n\n저장 후 사이트에서 눈으로 확인하세요.`
+      : `상품 ${codes.length}개에 LG전자구독 렌탈사 줄 ${regN}개를 새로 등록하고, 상품명/검색키워드도 바꿉니다.\n(제휴카드 ${won(nrPlan.card || c.card)}원 · 실제 사이트 데이터가 바뀝니다)\n\n진행할까요?`;
+    if (!confirm(msg)) return;
+    nrBusy = true; nrStop = false; nrLock(true);
+    let ok = 0, fail = 0;
+    try {
+      await pool(codes, mode === 'test' ? 1 : 3, async (code) => {
+        try { await nrDoProduct(code, nrPlan.card || c.card); }
+        catch (err) { nrPlan.items.filter((x) => x.code === code && (x.status === 'reg' || x.status === 'fail')).forEach((x) => { x.status = 'fail'; x.runMsg = String(err && err.message || err); }); }
+        const its = nrPlan.items.filter((x) => x.code === code);
+        if (its.some((x) => x.status === 'fail')) fail++; else ok++;
+        log(`[신규등록] ${code}: ${its.map((x) => `${x.cycle} ${NR_LABEL[x.status]}${x.status === 'fail' ? '(' + x.runMsg + ')' : ''}`).join(' / ')}`);
+        nrRender();
+      }, () => nrStop);
+    } finally {
+      nrBusy = false; nrLock(false); nrRender();
+      log(`[신규등록] 끝: 상품 성공 ${ok} · 실패 ${fail}${nrStop ? ' (중지됨)' : ''}`);
+      if (mode === 'test') log(`시험 적용한 상품: ${location.origin}${editUrl(codes[0])}`);
+    }
+  }
+  function nrExport() {
+    if (!nrPlan) return;
+    const pv = (it, p) => (it.prices && it.prices[p] === 'x' ? '미운영' : it.prices && it.prices[p] ? it.prices[p] : '');
+    downloadXlsx('LG전자_신규렌탈료등록', [{ name: '신규등록', head: ['상태', '모델명', '관리주기', '엑셀 행', '36', '48', '60', '72', '상품코드', '상품명', '내용', '처리 결과'],
+      rows: nrPlan.items.map((it) => [NR_LABEL[it.status] || it.status, it.model, it.cycle || it.svcRaw || '', (it.rows || []).join('·'), pv(it, 36), pv(it, 48), pv(it, 60), pv(it, 72), it.code || '', it.name || '', it.msg || '', it.runMsg || '']) }]);
+  }
+  function initNewRegUi(left, right) {
+    const cfg = lsGet(NR_KEY, {});
+    const card = document.createElement('div');
+    card.className = 'card'; card.id = 'nrCard';
+    card.innerHTML = `<div class="card-h"><span class="step">N</span>${ICON(IC.flash)} 신규 상품 렌탈료 일괄 등록 (렌탈사 줄이 없는 냉장고 등)</div>
+      <div class="hint">불러온 엑셀(모델명·케어십형태·방문주기·36~72개월)의 줄마다 <b>모델명이 같은 상품</b>을 찾아 <b>LG전자구독</b> 렌탈사 줄을 새로 등록합니다.<br>
+      관리유형 방문 · 관리주기 <b>"12개월방문 / 라이트"</b>처럼, <b>금액(할인)</b> = 엑셀 요금, 제휴카드 금액 = 요금 − 제휴카드. 같은 관리주기 줄이 이미 있으면 건너뜁니다.</div>
+      <div class="row" style="margin-top:6px;align-items:center"><span class="hint" style="margin:0">제휴카드 할인금액</span><input id="nrCard" type="text" style="width:90px" placeholder="26000"><span class="hint" style="margin:0">원 (비우면 LG전자구독 기본값)</span></div>
+      <div class="hint" style="margin-top:6px">추가 안내정보 문구 ({총요금} = 72개월 요금 × 72, {방문} = 12개월 등)</div>
+      <textarea id="nrBrief" rows="6" style="width:100%;box-sizing:border-box;margin-top:4px;font-size:12px"></textarea>
+      <label class="opt"><input type="checkbox" id="nrName"><span>상품명 앞부분 "LG전자" → "LG전자 구독" (이미 "LG전자 구독"이면 그대로)</span></label>
+      <label class="opt"><input type="checkbox" id="nrKwOn"><span>검색키워드에서 아래 문구 삭제 (쉼표로 여러 개, 다른 키워드는 그대로)</span></label>
+      <input id="nrKw" type="text" style="width:100%;box-sizing:border-box;margin-top:4px" placeholder="예: S836MTE032.CKOR">
+      <div class="go"><button id="nrGo">${ICON(IC.flash, 17)} 1. 미리보기 (사이트 수정 없음)</button><button id="nrStopBtn" class="sub" style="display:none">${ICON(IC.stop, 15)} 중지</button></div>
+      <progress id="nrProg" value="0" max="1" style="display:none;margin-top:10px"></progress>
+      <div id="nrText" class="hint"></div>`;
+    left.insertBefore(card, $('#lvCard') ? $('#lvCard').nextSibling : left.firstChild);
+    const res = document.createElement('div');
+    res.className = 'card'; res.id = 'nrBox'; res.style.display = 'none';
+    res.innerHTML = `<div class="card-h"><span class="step">N</span>${ICON(IC.table)} 신규 렌탈료 등록 결과 <span class="sp"></span><span id="nrSel" class="hint" style="margin:0;font-weight:700;color:var(--pri)"></span></div>
+      <div class="row" style="margin-top:0"><span style="flex:1"></span><button class="sub" id="nrXlsx">${ICON(IC.down, 15)} 결과 엑셀 저장</button></div>
+      <div class="tblwrap" style="margin-top:10px"><table><thead><tr><th>상태</th><th>엑셀 (모델 · 관리주기)</th><th>사이트 상품</th><th>내용</th></tr></thead><tbody id="nrRows"></tbody></table></div>
+      <div class="go"><button id="nrTest" class="sub">${ICON(IC.play, 16)} 2. 1개 상품만 시험 적용</button><button id="nrAll" class="warn">${ICON(IC.play, 16)} 3. 전체 적용</button></div>
+      <div class="hint">대상 = <b>등록 예정</b> 줄이 있거나 상품명/검색키워드를 바꿀 상품. 상품 하나씩: 상품명·검색키워드 저장 → 렌탈사 줄 등록 → 다시 읽어 확인. "상품 없음/여러 개/엑셀 확인"은 건드리지 않습니다.</div>`;
+    right.insertBefore(res, right.firstChild);
+    $('#nrCard').value = cfg.card ? String(cfg.card) : '';
+    $('#nrBrief').value = cfg.brief || NR_BRIEF_DEF;
+    $('#nrName').checked = cfg.nameOn !== false;
+    $('#nrKwOn').checked = cfg.kwOn !== false;
+    $('#nrKw').value = cfg.kw != null ? cfg.kw : 'S836MTE032.CKOR, Z495MQQ212.AKOR';   // 복사 원본 상품의 모델코드가 남은 것 (2026-11-13 냉장고 44개·김치냉장고 13개)
+    ['#nrCard', '#nrBrief', '#nrName', '#nrKwOn', '#nrKw'].forEach((s) => $(s).addEventListener('change', nrSaveCfg));
+    $('#nrGo').addEventListener('click', nrPreview);
+    $('#nrStopBtn').addEventListener('click', () => { nrStop = true; });
+    $('#nrTest').addEventListener('click', () => nrRun('test'));
+    $('#nrAll').addEventListener('click', () => nrRun('all'));
+    $('#nrXlsx').addEventListener('click', nrExport);
+  }
+
+  function initLivingUi() {
+    const left = root.querySelector('.col-l'), right = root.querySelector('.col-r');
+    if (!left || !right || !LV) return;
+    const card = document.createElement('div');
+    card.className = 'card'; card.id = 'lvCard';
+    card.innerHTML = `<div class="card-h"><span class="step">2</span>${ICON(IC.sliders)} 리빙·냉장고 검수 (개편: 방문관리별 렌탈사 줄)</div>
+      <div class="hint">리빙·냉장고 엑셀(모델명·케어십형태(서비스타입)·방문주기·36~72개월, 냉장고는 <b>구분1(단품모델명)</b>도 같은 모델로 봄)을 <b>렌탈사명 LG전자구독 · 진열</b> 상품과 비교합니다.<br>
+      상품 하나 = 모델 하나, 그 안의 렌탈사 줄 관리주기(예: <b>6개월방문 / 라이트 플러스</b>, <b>24개월방문 / 프리미엄</b>, <b>셀프관리</b>)로 엑셀 줄과 짝짓습니다. 분석은 사이트를 수정하지 않습니다.</div>
+      <div id="lvXl" class="hint" style="margin-top:6px"></div>
+      <div class="hint" style="margin-top:6px">분석에서 뺄 제품군 (쉼표로 여러 개, 엑셀 "제품군" 글자에 들어 있으면 제외)</div>
+      <input id="lvExclude" type="text" placeholder="예: 미니워시, 슈케어" style="width:100%;box-sizing:border-box;margin-top:4px">
+      <label class="opt"><input type="checkbox" id="lvOptBrief" checked><span>추가안내정보의 총 케어솔루션 요금(72개월 × 72)·"N개월 방문 기준"도 비교</span></label>
+      <div class="go"><button id="lvGo">${ICON(IC.flash, 17)} 분석 시작 (사이트 수정 없음)</button><button id="lvStopBtn" class="sub" style="display:none">${ICON(IC.stop, 15)} 중지</button></div>
+      <progress id="lvProg" value="0" max="1" style="display:none;margin-top:10px"></progress>
+      <div id="lvText" class="hint"></div>`;
+    const lgCard = $('#lgCard');
+    if (lgCard) left.insertBefore(card, lgCard); else left.appendChild(card);
+    const res = document.createElement('div');
+    res.className = 'card'; res.id = 'lvBox'; res.style.display = 'none';
+    res.innerHTML = `<div class="card-h"><span class="step">3</span>${ICON(IC.table)} 리빙·냉장고 검수 결과 <span class="sp"></span><span id="lvSel" class="hint" style="margin:0;font-weight:700;color:var(--pri)"></span></div>
+      <div id="lvSum" class="hint" style="color:var(--txt)"></div>
+      <div class="sbar"><span class="sico">${ICON('<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/>', 18)}</span><input id="lvQ" type="text" placeholder="모델명·상품코드·방문관리로 찾기" autocomplete="off"><button class="sx" id="lvQClear" style="display:none">✕</button><button class="sgo" id="lvQBtn">검색</button></div>
+      <div class="qinfo" id="lvQInfo"></div>
+      <div class="chips" id="lvChips"></div>
+      <div class="row" style="margin-top:0"><button class="sub" id="lvSelOk">변경 있음 모두 선택</button><button class="sub" id="lvSelNone">표시된 건 선택 해제</button><span style="flex:1"></span><button class="sub" id="lvXlsx">${ICON(IC.down, 15)} 결과 엑셀 저장</button></div>
+      <div class="tblwrap" style="margin-top:10px"><table><thead><tr><th><input type="checkbox" id="lvAllChk" title="표시된 변경 건 전체 선택/해제"></th><th>상태</th><th>엑셀 (모델 · 케어십 · 방문주기 · 36/48/60/72)</th><th>사이트 상품 · 렌탈사 줄</th><th>내용</th></tr></thead><tbody id="lvRows"></tbody></table></div>
+      <div class="go"><button id="lvTest" class="sub">${ICON(IC.play, 16)} 1건만 시험 적용</button><button id="lvAll" class="warn">${ICON(IC.play, 16)} 선택한 건 전체 적용</button><button id="lvStopRun" class="sub" style="display:none">${ICON(IC.stop, 15)} 중지</button></div>
+      <div class="hint">반영은 <b>변경 있음</b> 중 체크했고 지금 표에 보이는 건만, 해당 렌탈사 줄의 렌탈료·금액(할인)(= 렌탈료 − 제휴카드)·관리주기·추가안내정보만 고칩니다. <b>신규 등록 필요</b> 건은 알려주기만 하고 만들지 않습니다(결과 엑셀의 "신규 등록 필요" 시트).</div>`;
+    right.insertBefore(res, right.firstChild);
+    { const sv = localStorage.getItem(LV_EXCL_KEY); let v = '미니워시'; try { if (sv != null) v = JSON.parse(sv); } catch { /* 기본값 */ } $('#lvExclude').value = v; }
+    $('#lvExclude').addEventListener('change', () => lsSet(LV_EXCL_KEY, $('#lvExclude').value.trim()));
+    $('#lvGo').addEventListener('click', lvAnalyze);
+    $('#lvStopBtn').addEventListener('click', () => { lvStop = true; });
+    $('#lvStopRun').addEventListener('click', () => { lvStop = true; });
+    $('#lvTest').addEventListener('click', () => lvRun('test'));
+    $('#lvAll').addEventListener('click', () => lvRun('all'));
+    $('#lvXlsx').addEventListener('click', lvExport);
+    $('#lvChips').addEventListener('click', (e) => { const b = e.target.closest('[data-f]'); if (b) { lvFilter = b.dataset.f; renderLv(); } });
+    const doSearch = () => { lvQuery = $('#lvQ').value.trim(); $('#lvQClear').style.display = lvQuery ? '' : 'none'; renderLv(); };
+    $('#lvQBtn').addEventListener('click', doSearch);
+    $('#lvQ').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } });
+    $('#lvQClear').addEventListener('click', () => { $('#lvQ').value = ''; doSearch(); });
+    const save = () => ssSet(LV_PLAN_KEY, lvPlan);
+    $('#lvRows').addEventListener('change', (e) => {
+      const k = e.target.dataset && e.target.dataset.k;
+      if (!k || !lvPlan) return;
+      lvPlan.selected = e.target.checked ? [...new Set([...lvPlan.selected, k])] : lvPlan.selected.filter((x) => x !== k);
+      save(); renderLv();
+    });
+    $('#lvAllChk').addEventListener('change', (e) => {
+      if (!lvPlan) return;
+      const ks = lvPlan.items.filter((r) => lvInView(r) && r.status === 'ok').map((r) => r.key);
+      lvPlan.selected = e.target.checked ? [...new Set([...lvPlan.selected, ...ks])] : lvPlan.selected.filter((k) => !ks.includes(k));
+      save(); renderLv();
+    });
+    $('#lvSelOk').addEventListener('click', () => { if (!lvPlan) return; lvPlan.selected = [...new Set([...lvPlan.selected, ...lvPlan.items.filter((r) => lvInView(r) && r.status === 'ok').map((r) => r.key)])]; save(); renderLv(); });
+    $('#lvSelNone').addEventListener('click', () => { if (!lvPlan) return; const del = new Set(lvPlan.items.filter(lvInView).map((r) => r.key)); lvPlan.selected = lvPlan.selected.filter((k) => !del.has(k)); save(); renderLv(); });
+    const saved = ssGet(LV_PLAN_KEY);
+    if (saved && saved.items) { lvPlan = saved; renderLv(); }
+    lvInfo();
+    initNewRegUi(left, right);
+  }
+
+  // ====================================================================
   // 시작
   // ====================================================================
   window.addEventListener('unhandledrejection', (e) => {
@@ -3097,7 +3757,7 @@ ${nSim ? `· 엑셀에 비슷한 모델 있음 ${nSim}건 (같은 제품일 수 
       e.preventDefault();
     } catch { /* 무시 */ }
   });
-  if (IS_LIST) { initListUi(); initLgUi(); initDisUi(); }
+  if (IS_LIST) { initListUi(); initLgUi(); initLivingUi(); initDisUi(); }
   refreshRun();
   tick();
   if (IS_LIST) tickListDel();

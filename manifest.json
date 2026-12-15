@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TNC LG전자 렌탈료 검수",
-  "version": "0.1.1",
+  "version": "0.5.2",
   "description": "LG전자(단독몰) 엑셀의 카테고리별 구독료·방문주기·서비스타입을 사이트와 비교하고 수정합니다. (분석 → 확인 → 실행)",
   "permissions": [
     "storage",
@@ -26,6 +26,7 @@
       ],
       "js": [
         "lib/xlsx.full.min.js",
+        "living.js",
         "content.js"
       ],
       "run_at": "document_idle"
